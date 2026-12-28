@@ -1,7 +1,10 @@
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 from playwright.sync_api import sync_playwright
 import re
 import time
+
+from scanner.browser_config import get_chromium_launch_args
+from scanner.url_validator import should_allow_browser_request, validate_additional_page, validate_scan_url
 
 ERROR_PAGE_PATTERNS = re.compile(
     r"err_|dns_probe|can't be reached|not found|404|access denied|"
@@ -11,15 +14,20 @@ ERROR_PAGE_PATTERNS = re.compile(
 
 
 def _build_page_urls(base_url: str, additional_pages: list[str] | None) -> list[str]:
-    urls = [base_url.rstrip("/")]
+    base_clean = base_url.rstrip("/")
+    ok, _ = validate_scan_url(base_clean)
+    if not ok:
+        return []
+
+    urls = [base_clean]
     seen = {urls[0]}
 
     for path in additional_pages or []:
-        path = path.strip()
-        if not path:
+        if not path or not path.strip():
             continue
-        full_url = path if path.startswith("http") else urljoin(base_url, path.lstrip("/"))
-        full_url = full_url.rstrip("/")
+        page_ok, _, full_url = validate_additional_page(base_clean, path)
+        if not page_ok or not full_url:
+            continue
         if full_url not in seen:
             seen.add(full_url)
             urls.append(full_url)
@@ -57,13 +65,36 @@ def capture_traffic(
     start_time = time.time()
     timeout_ms = 25000 if scan_depth == "thorough" else 15000
     urls_to_scan = _build_page_urls(url, additional_pages)
+    if not urls_to_scan:
+        return {
+            "requests": [],
+            "reachable": False,
+            "error": "Invalid or blocked URL.",
+            "metadata": {
+                "pages_scanned": [],
+                "pages_failed": [],
+                "page_title": None,
+                "scan_duration_seconds": 0.0,
+                "total_requests_captured": 0,
+                "scan_depth": scan_depth,
+            },
+        }
     primary_url = urls_to_scan[0]
     primary_error = None
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+        browser = p.chromium.launch(headless=True, args=get_chromium_launch_args())
         context = browser.new_context()
         page = context.new_page()
+
+        def guard_route(route):
+            req = route.request
+            if should_allow_browser_request(req.url, req.resource_type):
+                route.continue_()
+            else:
+                route.abort()
+
+        page.route("**/*", guard_route)
 
         def handle_request(request):
             try:

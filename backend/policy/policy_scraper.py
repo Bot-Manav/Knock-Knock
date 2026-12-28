@@ -1,7 +1,12 @@
 import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin
 from playwright.sync_api import sync_playwright
+
+from scanner.browser_config import get_chromium_launch_args
+from scanner.url_validator import should_allow_browser_request, validate_scan_url
+
+MAX_REDIRECTS = 5
 
 # Keywords for discovering policy links
 POLICY_KEYWORDS = ["privacy", "policy", "data", "gdpr", "legal", "terms", "security", "privacy-notice", "privacy-statement", "cookie-policy", "ccpa"]
@@ -13,24 +18,57 @@ VALIDATION_PHRASES = [
     "how we use your information", "data retention", "sell my personal information", "your rights"
 ]
 
-def fetch_html(url: str, timeout: int = 10) -> str:
-    """Fetches HTML using standard requests."""
-    try:
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
-        response = requests.get(url, headers=headers, timeout=timeout)
-        if response.status_code == 200:
-            return response.text
-    except Exception as e:
-        print(f"Requests fetch failed for {url}: {e}")
+def fetch_html(url: str, timeout: int = 10, max_redirects: int = MAX_REDIRECTS) -> str:
+    """Fetches HTML using standard requests with hop-by-hop SSRF redirect validation."""
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
+    current_url = url
+    for _ in range(max_redirects + 1):
+        ok, err = validate_scan_url(current_url)
+        if not ok:
+            print(f"Blocked unsafe policy fetch URL {current_url}: {err}")
+            return ""
+        try:
+            response = requests.get(
+                current_url,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+            )
+            if 300 <= response.status_code < 400:
+                location = response.headers.get("Location")
+                if not location:
+                    return ""
+                current_url = urljoin(current_url, location)
+                continue
+            if response.status_code == 200:
+                return response.text
+            return ""
+        except Exception as e:
+            print(f"Requests fetch failed for {current_url}: {e}")
+            return ""
+    print(f"Too many redirects fetching {url}")
     return ""
 
 def fetch_with_playwright(url: str, timeout: int = 15000) -> str:
     """Fetches HTML using Playwright as a fallback for dynamic pages."""
+    ok, err = validate_scan_url(url)
+    if not ok:
+        print(f"Blocked unsafe Playwright policy URL {url}: {err}")
+        return ""
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            browser = p.chromium.launch(headless=True, args=get_chromium_launch_args())
             context = browser.new_context()
             page = context.new_page()
+
+            def guard_route(route):
+                req = route.request
+                if should_allow_browser_request(req.url, req.resource_type):
+                    route.continue_()
+                else:
+                    route.abort()
+
+            page.route("**/*", guard_route)
             page.goto(url, wait_until="domcontentloaded", timeout=timeout)
             html = page.content()
             browser.close()
@@ -40,7 +78,7 @@ def fetch_with_playwright(url: str, timeout: int = 15000) -> str:
     return ""
 
 def find_policy_links(html: str, base_url: str) -> list:
-    """Extracts all <a> tags and finds candidate policy links."""
+    """Extracts all <a> tags and finds validated candidate policy links."""
     soup = BeautifulSoup(html, "html.parser")
     candidates = set()
     
@@ -52,8 +90,9 @@ def find_policy_links(html: str, base_url: str) -> list:
         for kw in POLICY_KEYWORDS:
             if kw in text or kw in href.lower():
                 absolute_url = urljoin(base_url, href)
-                # Ensure it's not a javascript/mailto link
-                if absolute_url.startswith("http"):
+                # Ensure it's a valid public http(s) URL (blocks javascript/mailto/SSRF links)
+                ok, _ = validate_scan_url(absolute_url)
+                if ok:
                     candidates.add(absolute_url)
                 break
                 
@@ -107,6 +146,16 @@ def scrape_policy(base_url: str) -> dict:
     Main orchestrator for policy detection.
     Returns structured JSON with status, url, content, and confidence.
     """
+    ok, _ = validate_scan_url(base_url)
+    if not ok:
+        return {
+            "status": "NOT_FOUND",
+            "url": None,
+            "content": None,
+            "summary": None,
+            "confidence": "NONE",
+            "insight": "Invalid or blocked URL.",
+        }
     print(f"Starting policy detection for {base_url}")
     
     # 1. Fetch homepage
@@ -170,7 +219,17 @@ def scrape_policy(base_url: str) -> dict:
     }
 
 def scrape_specific_policy_url(url: str) -> dict:
-    """Scrapes a specific URL provided by the user."""
+    """Scrapes a specific URL provided by the user after SSRF validation."""
+    ok, err = validate_scan_url(url)
+    if not ok:
+        return {
+            "status": "NOT_FOUND",
+            "url": url,
+            "content": None,
+            "summary": None,
+            "confidence": "NONE",
+            "insight": err or "Invalid or blocked policy URL.",
+        }
     print(f"Checking provided custom URL: {url}")
     html = fetch_html(url)
     if not html:
